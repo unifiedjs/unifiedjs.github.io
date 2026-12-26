@@ -7,6 +7,23 @@
  * @property {string} documentation_url
  * @property {string} message
  *
+ * @typedef NpmRegistryVersion
+ * @property {string | undefined} [deprecated]
+ * @property {string | undefined} [description]
+ * @property {Array<string> | undefined} [keywords]
+ * @property {string | undefined} [license]
+ * @property {{type?: string, url?: string} | undefined} [repository]
+ *
+ * @typedef {{
+ *   'dist-tags'?: Record<string, string> | undefined,
+ *   description?: string | undefined,
+ *   keywords?: Array<string> | undefined,
+ *   license?: string | undefined,
+ *   name?: string | undefined,
+ *   repository?: {type?: string, url?: string} | undefined,
+ *   versions?: Record<string, NpmRegistryVersion> | undefined
+ * }} NpmRegistryResult
+ *
  * @typedef NpmsPackageCollectedBucket
  * @property {number} count
  * @property {string} from
@@ -173,6 +190,7 @@ assert.ok(npmToken)
 const hawkgirl = 'application/vnd.github.hawkgirl-preview+json'
 const ghEndpoint = 'https://api.github.com/graphql'
 const npmsEndpoint = 'https://api.npms.io/v2/package'
+const npmRegistryEndpoint = 'https://registry.npmjs.org'
 const npmDownloadsEndpoint = 'https://api.npmjs.org/downloads'
 
 /** @type {Set<string>} */
@@ -783,35 +801,89 @@ async function getPackage(project, manifest, packageJson) {
     body = /** @type {NpmsPackageResult} */ (await response.json())
   } catch {}
 
-  if (!body || !body.collected || !body.score) {
-    console.warn('%s#%s: could not connect to npms', repo, manifest)
-    return
+  /** @type {string | undefined} */
+  let name
+  /** @type {string | undefined} */
+  let description
+  /** @type {Array<string>} */
+  let keywords = []
+  /** @type {string | undefined} */
+  let license
+  /** @type {string | undefined} */
+  let latest
+  /** @type {string | undefined} */
+  let url
+  /** @type {string | undefined} */
+  let deprecated
+  let score = 0
+
+  if (body && body.collected && body.score) {
+    name = body.collected.metadata.name || undefined
+    description = body.collected.metadata.description || undefined
+    keywords = body.collected.metadata.keywords || []
+    license = body.collected.metadata.license || undefined
+    latest = body.collected.metadata.version || undefined
+    const repository = body.collected.metadata.repository
+    url = (repository && repository.url) || undefined
+    deprecated = body.collected.metadata.deprecated || undefined
+    score = body.score.final || 0
+    // Note: we used to look at `dependents`, but that’s always on `0` apparently now?
+  } else {
+    console.warn(
+      '%s#%s: could not connect to npms, falling back to npm registry',
+      repo,
+      manifest
+    )
+
+    /** @type {NpmRegistryResult | undefined} */
+    let registryBody
+
+    try {
+      const response = await fetch(
+        [npmRegistryEndpoint, encodeURIComponent(packageJson.name)].join('/')
+      )
+      if (response.ok) {
+        registryBody = /** @type {NpmRegistryResult} */ (
+          await response.json()
+        )
+      }
+    } catch {}
+
+    if (!registryBody || !registryBody.name) {
+      console.warn(
+        '%s#%s: could not find package on npm registry',
+        repo,
+        manifest
+      )
+      return
+    }
+
+    const latestVersion = registryBody['dist-tags']?.latest
+    const versionData =
+      latestVersion && registryBody.versions
+        ? registryBody.versions[latestVersion]
+        : undefined
+
+    name = registryBody.name || undefined
+    description =
+      versionData?.description || registryBody.description || undefined
+    keywords = versionData?.keywords || registryBody.keywords || []
+    license = versionData?.license || registryBody.license || undefined
+    latest = latestVersion || undefined
+    url =
+      versionData?.repository?.url || registryBody.repository?.url || undefined
+    deprecated = versionData?.deprecated || undefined
+    score = 0
   }
-
-  // To do: this would probably go higher? If there’s an error returned?
-  // if (body.code === 'NOT_FOUND') {
-  //   console.warn('%s#%s: could not find package (on npms)', repo, manifest)
-  //   return
-  // }
-
-  const name = body.collected.metadata.name || undefined
-  const description = body.collected.metadata.description || undefined
-  const keywords = body.collected.metadata.keywords || []
-  const license = body.collected.metadata.license || undefined
-  const latest = body.collected.metadata.version || undefined
-  const repository = body.collected.metadata.repository
-  const url = (repository && repository.url) || undefined
-  const score = body.score.final || 0
-  // Note: we used to look at `dependents`, but that’s always on `0` apparently now?
 
   if (!name) return
 
-  if (body.collected.metadata.deprecated) {
+  if (deprecated) {
     console.warn(
       '%s#%s: ignoring deprecated package: %s',
       repo,
       manifest,
-      body.collected.metadata.deprecated
+      deprecated
     )
     return
   }
